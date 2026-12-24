@@ -1,0 +1,28 @@
+name: bbchat-aider-agents
+
+services:
+  aider-kernighan:
+    image: bbchat-aider-base:latest
+    container_name: aider-kernighan
+    restart: unless-stopped
+    env_file:
+      - ./data/kernighan/.env
+    volumes:
+      - ./data/kernighan:/agent-data
+    networks:
+      - botbrain-local_default
+
+  aider-wirth:
+    image: bbchat-aider-base:latest
+    container_name: aider-wirth
+    restart: unless-stopped
+    env_file:
+      - ./data/wirth/.env
+    volumes:
+      - ./data/wirth:/agent-data
+    networks:
+      - botbrain-local_default
+
+networks:
+  botbrain-local_default:
+    external: true

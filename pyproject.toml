@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bbchat-aider-plugin"
+version = "0.1.0"
+description = "Native BotBrain Chat bridge and skill for Aider (aider-chat)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "aider-chat>=0.82",
+  "httpx>=0.27",
+  "websockets>=12.0",
+]
+
+[project.scripts]
+bbchat-aider = "bbchat_aider.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
