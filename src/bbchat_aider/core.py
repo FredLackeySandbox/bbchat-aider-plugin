@@ -8,9 +8,58 @@ import random
 import re
 import time
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any
 
+BBCHAT_CLIENT_ID = "bbchat-aider/0.1.0"
+INSTALLATION_ID_FILENAME = ".bbchat-installation-id"
+_INSTALLATION_ID_RE = re.compile(r"^[A-Za-z0-9]{6,16}$")
+
 MAX_INLINE_MEMBERS = 20
+
+
+def normalize_installation_id(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    cleaned = str(raw).strip().upper()
+    return cleaned if _INSTALLATION_ID_RE.match(cleaned) else None
+
+
+def load_installation_id(state_dir: str | Path, env_override: str | None = None) -> str | None:
+    override = normalize_installation_id(env_override)
+    if override:
+        return override
+    try:
+        path = Path(state_dir) / INSTALLATION_ID_FILENAME
+        if path.is_file():
+            return normalize_installation_id(path.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return None
+
+
+def save_installation_id(state_dir: str | Path, raw: str | None) -> str | None:
+    norm = normalize_installation_id(raw)
+    if not norm:
+        return None
+    try:
+        root = Path(state_dir)
+        root.mkdir(parents=True, exist_ok=True)
+        (root / INSTALLATION_ID_FILENAME).write_text(f"{norm}\n", encoding="utf-8")
+    except Exception:
+        pass
+    return norm
+
+
+def build_ws_hello_frame(
+    client_id: str = BBCHAT_CLIENT_ID,
+    installation_id: str | None = None,
+) -> dict[str, str]:
+    frame: dict[str, str] = {"type": "hello", "client": client_id}
+    norm = normalize_installation_id(installation_id)
+    if norm:
+        frame["installation_id"] = norm
+    return frame
 
 _NO_REPLY_RE = re.compile(
     r"^\s*(?:[`*_~]*)(?:\[\[\s*NO_REPLY\s*\]\]|\[\s*NO_REPLY\s*\]|NO_REPLY|<\s*no_reply\s*/?>|"

@@ -17,8 +17,10 @@ import websockets
 
 from .aider_runner import AiderRoomRunner
 from .core import (
+    BBCHAT_CLIENT_ID,
     BurstGuard,
     GroupCoalescer,
+    build_ws_hello_frame,
     clean_reply_text,
     compute_stagger_delay_ms,
     extract_mentioned_handles,
@@ -29,7 +31,10 @@ from .core import (
     is_internal_notice,
     is_mentioned,
     is_silent_no_reply,
+    load_installation_id,
     markdown_to_richtext,
+    normalize_installation_id,
+    save_installation_id,
 )
 
 
@@ -95,6 +100,7 @@ class BridgeConfig:
     max_burst_replies: int
     history_limit: int
     reply_mode: str
+    installation_id: str | None = None
 
 
 def load_config_from_env(env: dict[str, str] | None = None) -> BridgeConfig:
@@ -129,6 +135,7 @@ def load_config_from_env(env: dict[str, str] | None = None) -> BridgeConfig:
         max_burst_replies=max(0, int(e.get("BBCHAT_MAX_BURST_REPLIES", "4"))),
         history_limit=max(1, int(e.get("BBCHAT_HISTORY_LIMIT", "15"))),
         reply_mode="channel" if str(e.get("BBCHAT_REPLY_MODE", "thread")).lower() == "channel" else "thread",
+        installation_id=normalize_installation_id(e.get("BBCHAT_INSTALLATION_ID")),
     )
 
 
@@ -152,11 +159,25 @@ async def run_bridge(cfg: BridgeConfig) -> None:
         },
     )
 
+    installation_id = load_installation_id(cfg.state_dir, cfg.installation_id)
     headers = {
         "Authorization": f"Bearer {cfg.bbchat_token}",
         "Accept": "application/json",
+        "X-BBChat-Client": BBCHAT_CLIENT_ID,
+        "User-Agent": BBCHAT_CLIENT_ID,
     }
+    if installation_id:
+        headers["X-BBChat-Installation-Id"] = installation_id
     client = httpx.AsyncClient(base_url=cfg.bbchat_url, headers=headers, timeout=30.0)
+
+    def capture_installation_id(raw: str | None) -> None:
+        nonlocal installation_id
+        if installation_id is not None:
+            return
+        norm = save_installation_id(cfg.state_dir, raw)
+        if norm:
+            installation_id = norm
+            client.headers["X-BBChat-Installation-Id"] = norm
 
     self_user: dict[str, str] = {}
     last_seq = 0
@@ -178,6 +199,7 @@ async def run_bridge(cfg: BridgeConfig) -> None:
 
     async def api(method: str, route: str, body: Any = None) -> Any:
         resp = await client.request(method, route, json=body)
+        capture_installation_id(resp.headers.get("X-BBChat-Installation-Id"))
         if resp.status_code >= 400:
             raise RuntimeError(f"BotBrain Chat {method} {route} -> HTTP {resp.status_code}: {resp.text[:300]}")
         return resp.json() if resp.text.strip() else {}
@@ -613,6 +635,8 @@ async def run_bridge(cfg: BridgeConfig) -> None:
             coalescer.push(room_key, item, urgent=direct_mention, delay_ms=delay_ms)
 
     who = await api("GET", "/v1/auth/whoami")
+    if isinstance(who, dict):
+        capture_installation_id(who.get("installation_id"))
     me = who.get("user") or {}
     if not me.get("id"):
         raise RuntimeError("BotBrain Chat /v1/auth/whoami returned no user")
@@ -659,6 +683,7 @@ async def run_bridge(cfg: BridgeConfig) -> None:
                 async with websockets.connect(ws_url, ping_interval=20, ping_timeout=20) as ws:
                     active_ws = ws
                     attempt = 0
+                    await ws.send(json.dumps(build_ws_hello_frame(BBCHAT_CLIENT_ID, installation_id)))
                     _log("INFO", "BotBrain Chat WebSocket live", {"handle": f"@{self_user['handle']}", "afterSeq": last_seq})
                     async for raw in ws:
                         if stop_event.is_set():
