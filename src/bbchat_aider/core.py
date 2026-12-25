@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 import re
 import time
 from collections.abc import Awaitable, Callable
@@ -299,7 +300,7 @@ def extract_mentioned_handles(text: str | None) -> list[str]:
     return seen
 
 
-def is_mentioned(
+def is_direct_mention(
     text: str | None,
     self_handle: str,
     body_json: Any = None,
@@ -307,12 +308,7 @@ def is_mentioned(
 ) -> bool:
     handles = extract_mentioned_handles(text)
     self_h = self_handle.lower()
-    if (
-        (self_h and self_h in handles)
-        or "channel" in handles
-        or "here" in handles
-        or "everyone" in handles
-    ):
+    if self_h and self_h in handles:
         return True
     if self_user_id and body_json is not None:
         try:
@@ -321,6 +317,41 @@ def is_mentioned(
         except Exception:
             pass
     return False
+
+
+def is_mentioned(
+    text: str | None,
+    self_handle: str,
+    body_json: Any = None,
+    self_user_id: str = "",
+) -> bool:
+    if is_direct_mention(text, self_handle, body_json, self_user_id):
+        return True
+    handles = extract_mentioned_handles(text)
+    return "channel" in handles or "here" in handles or "everyone" in handles
+
+
+def compute_stagger_delay_ms(
+    *,
+    is_direct: bool,
+    direct_mention: bool,
+    recently_participated: bool = False,
+    min_ms: int = 2000,
+    max_ms: int = 10_000,
+    recent_min_ms: int = 1200,
+    recent_max_ms: int = 3500,
+    rng: Callable[[], float] | None = None,
+) -> int:
+    if is_direct or direct_mention:
+        return 0
+    r = (rng or random.random)()
+    if recently_participated:
+        lo = max(0, recent_min_ms)
+        hi = max(lo, recent_max_ms)
+        return int(round(lo + r * (hi - lo)))
+    lo = max(0, min_ms)
+    hi = max(lo, max_ms)
+    return int(round(lo + r * (hi - lo)))
 
 
 def format_room_id_label(channel_kind: str, channel_id: str, channel_name: str = "") -> str:
@@ -358,6 +389,8 @@ def format_room_context(
     thread_root_id: str | None = None,
     body: str = "",
     history_lines: list[str] | None = None,
+    room_update_lines: list[str] | None = None,
+    active_typers: list[str] | None = None,
     is_batch: bool = False,
     is_session_init: bool = True,
     members_updated: bool = False,
@@ -391,6 +424,16 @@ def format_room_context(
     else:
         lines.append(f"{sender_label}: {body}" if sender_label else body)
 
+    if room_update_lines:
+        lines.append("[room activity while you waited]")
+        lines.extend(room_update_lines)
+        lines.append(
+            "[etiquette check: if a teammate already covered this, react with [[REACT:👍]] or output NO_REPLY instead of repeating them.]"
+        )
+
+    if active_typers:
+        lines.append(f"[currently typing: {', '.join(active_typers)}]")
+
     return "\n".join(lines)
 
 
@@ -418,16 +461,16 @@ class BurstGuard:
 
 
 class GroupCoalescer:
-    """Leading-edge + trailing, typing-aware & busy-aware async group coalescer."""
+    """Staggered, typing-aware & busy-aware async group coalescer."""
 
     def __init__(
         self,
         debounce_ms: int,
         on_flush: Callable[[str, list[Any]], Awaitable[None]],
         *,
-        typing_hold_max_ms: int = 8000,
-        typing_step_ms: int = 1500,
-        is_peer_typing: Callable[[str], bool] | None = None,
+        typing_hold_max_ms: int = 20_000,
+        typing_step_ms: int = 4000,
+        is_peer_typing: Callable[[str], bool | Awaitable[bool]] | None = None,
     ) -> None:
         self.debounce_sec = max(0, debounce_ms) / 1000.0
         self.on_flush = on_flush
@@ -449,26 +492,35 @@ class GroupCoalescer:
         if self._buffers.get(key) and key not in self._tasks:
             self._schedule(key, self.debounce_sec)
 
-    def push(self, key: str, item: Any, *, urgent: bool = False) -> None:
-        if self.debounce_sec == 0 and key not in self._busy:
+    def push(
+        self,
+        key: str,
+        item: Any,
+        *,
+        urgent: bool = False,
+        delay_ms: int | None = None,
+    ) -> None:
+        if urgent and key not in self._busy and key not in self._tasks:
+            self._last_flush[key] = time.monotonic()
+            asyncio.create_task(self.on_flush(key, [item]))
+            return
+        if delay_ms == 0 and self.debounce_sec == 0 and key not in self._busy:
+            self._last_flush[key] = time.monotonic()
             asyncio.create_task(self.on_flush(key, [item]))
             return
 
         now = time.monotonic()
-        last = self._last_flush.get(key, 0.0)
-        has_pending = key in self._tasks
-
-        if key not in self._busy and not has_pending and (urgent or (now - last) >= self.debounce_sec):
-            self._last_flush[key] = now
-            asyncio.create_task(self.on_flush(key, [item]))
-            return
-
         buf = self._buffers.setdefault(key, [])
         if not buf:
             self._first_buffered[key] = now
         buf.append(item)
         if key not in self._busy:
-            delay = min(0.25, self.debounce_sec) if urgent else self.debounce_sec
+            if urgent:
+                delay = min(0.25, self.debounce_sec)
+            elif delay_ms is not None:
+                delay = max(0.0, delay_ms / 1000.0)
+            else:
+                delay = self.debounce_sec
             self._schedule(key, delay)
 
     def _schedule(self, key: str, delay_sec: float) -> None:
@@ -487,9 +539,17 @@ class GroupCoalescer:
                     self._first_buffered.pop(key, None)
                     return
                 waited = time.monotonic() - self._first_buffered.get(key, time.monotonic())
-                if self.is_peer_typing and self.is_peer_typing(key) and waited < self.typing_hold_max_sec:
+                peer_typing = False
+                if self.is_peer_typing:
+                    try:
+                        res = self.is_peer_typing(key)
+                        peer_typing = bool(await res if asyncio.iscoroutine(res) else res)
+                    except Exception:
+                        peer_typing = False
+                if peer_typing and waited < self.typing_hold_max_sec:
                     remaining = self.typing_hold_max_sec - waited
-                    self._schedule(key, max(0.025, min(self.typing_step_sec, remaining)))
+                    jittered_step = self.typing_step_sec * (0.85 + random.random() * 0.4)
+                    self._schedule(key, max(0.025, min(jittered_step, remaining)))
                     return
                 batch = self._buffers.pop(key, [])
                 self._first_buffered.pop(key, None)

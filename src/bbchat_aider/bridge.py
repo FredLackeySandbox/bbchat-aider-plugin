@@ -20,10 +20,12 @@ from .core import (
     BurstGuard,
     GroupCoalescer,
     clean_reply_text,
+    compute_stagger_delay_ms,
     extract_mentioned_handles,
     extract_reaction_directive,
     format_members_summary,
     format_room_context,
+    is_direct_mention,
     is_internal_notice,
     is_mentioned,
     is_silent_no_reply,
@@ -39,7 +41,25 @@ def _log(level: str, msg: str, meta: dict[str, Any] | None = None) -> None:
         print(f"[{ts}] {level} {msg}", flush=True)
 
 
+def _load_etiquette_skill() -> str:
+    candidates = [
+        Path("/opt/bbchat-aider/skills/bbchat-etiquette/SKILL.md"),
+        Path(__file__).resolve().parents[2] / "skills" / "bbchat-etiquette" / "SKILL.md",
+        Path.home() / ".agents" / "skills" / "bbchat-etiquette" / "SKILL.md",
+    ]
+    for p in candidates:
+        try:
+            if p.is_file():
+                txt = p.read_text(encoding="utf-8").strip()
+                if txt:
+                    return txt
+        except Exception:
+            continue
+    return ""
+
+
 def _load_system_prompt(workspace_dir: str, explicit_file: str = "") -> str:
+    base = ""
     candidates = [explicit_file, str(Path(workspace_dir) / "AGENTS.md")]
     for raw in candidates:
         if not raw:
@@ -48,8 +68,12 @@ def _load_system_prompt(workspace_dir: str, explicit_file: str = "") -> str:
         if p.is_file():
             txt = p.read_text(encoding="utf-8").strip()
             if txt:
-                return txt
-    return ""
+                base = txt
+                break
+    etiquette = _load_etiquette_skill()
+    if etiquette and "bbchat-etiquette" not in base:
+        return f"{base}\n\n{etiquette}".strip() if base else etiquette
+    return base
 
 
 @dataclass
@@ -66,6 +90,8 @@ class BridgeConfig:
     auto_join_threads: bool
     group_debounce_ms: int
     typing_hold_max_ms: int
+    stagger_min_ms: int
+    stagger_max_ms: int
     max_burst_replies: int
     history_limit: int
     reply_mode: str
@@ -97,7 +123,9 @@ def load_config_from_env(env: dict[str, str] | None = None) -> BridgeConfig:
         channel_mode=channel_mode,
         auto_join_threads=str(e.get("BBCHAT_AUTO_JOIN_THREADS", "true")).lower() != "false",
         group_debounce_ms=max(0, int(e.get("BBCHAT_GROUP_DEBOUNCE_MS", "2500"))),
-        typing_hold_max_ms=max(0, int(e.get("BBCHAT_TYPING_HOLD_MAX_MS", "8000"))),
+        typing_hold_max_ms=max(0, int(e.get("BBCHAT_TYPING_HOLD_MAX_MS", "20000"))),
+        stagger_min_ms=max(0, int(e.get("BBCHAT_STAGGER_MIN_MS", "2000"))),
+        stagger_max_ms=max(0, int(e.get("BBCHAT_STAGGER_MAX_MS", "10000"))),
         max_burst_replies=max(0, int(e.get("BBCHAT_MAX_BURST_REPLIES", "4"))),
         history_limit=max(1, int(e.get("BBCHAT_HISTORY_LIMIT", "15"))),
         reply_mode="channel" if str(e.get("BBCHAT_REPLY_MODE", "thread")).lower() == "channel" else "thread",
@@ -140,6 +168,7 @@ async def run_bridge(cfg: BridgeConfig) -> None:
     dedup_ids: list[str] = []
     dedup_set: set[str] = set()
     participated_threads: set[str] = set()
+    last_spoke_at: dict[str, float] = {}
     backfilled_rooms: set[str] = set()
     initialized_sessions: dict[str, str] = {}
     room_locks: dict[str, asyncio.Lock] = {}
@@ -194,20 +223,40 @@ async def run_bridge(cfg: BridgeConfig) -> None:
         return ch or {"id": channel_id, "kind": "public", "name": channel_id, "member_ids": []}
 
     async def send_typing(channel_id: str, thread_root_id: str | None = None) -> None:
-        if active_ws is None:
-            return
-        try:
-            await active_ws.send(
-                json.dumps(
-                    {
-                        "type": "typing",
-                        "channel_id": channel_id,
-                        "thread_root_id": thread_root_id,
-                    }
+        if active_ws is not None:
+            try:
+                await active_ws.send(
+                    json.dumps(
+                        {
+                            "type": "typing",
+                            "channel_id": channel_id,
+                            "thread_root_id": thread_root_id,
+                        }
+                    )
                 )
+                return
+            except Exception:
+                pass
+        try:
+            await api(
+                "POST",
+                f"/v1/channels/{channel_id}/typing",
+                {"thread_root_id": thread_root_id},
             )
         except Exception:
             pass
+
+    async def get_active_typers(
+        channel_id: str, thread_root_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        try:
+            qs = f"?thread_root_id={thread_root_id}" if thread_root_id else ""
+            raw = await api("GET", f"/v1/channels/{channel_id}/typing{qs}")
+            if isinstance(raw, dict) and isinstance(raw.get("typers"), list):
+                return raw["typers"]
+        except Exception:
+            pass
+        return []
 
     def record_peer_typing(channel_id: str, thread_root_id: str | None, user_id: str) -> None:
         if not channel_id or not user_id or user_id == self_user.get("id"):
@@ -223,18 +272,67 @@ async def run_bridge(cfg: BridgeConfig) -> None:
         if not m:
             peer_typing.pop(room_key, None)
 
-    def is_peer_typing(room_key: str) -> bool:
+    def parse_room_key(room_key: str) -> tuple[str, str | None]:
+        if ":thread:" in room_key:
+            ch_id, tid = room_key.split(":thread:", 1)
+            return ch_id, tid or None
+        return room_key, None
+
+    async def is_peer_typing(room_key: str) -> bool:
         m = peer_typing.get(room_key)
-        if not m:
-            return False
-        now = time.monotonic()
-        expired = [uid for uid, exp in m.items() if exp <= now]
-        for uid in expired:
-            m.pop(uid, None)
-        if not m:
+        if m:
+            now = time.monotonic()
+            expired = [uid for uid, exp in m.items() if exp <= now]
+            for uid in expired:
+                m.pop(uid, None)
+            if m:
+                return True
             peer_typing.pop(room_key, None)
-            return False
-        return True
+        ch_id, tid = parse_room_key(room_key)
+        typers = await get_active_typers(ch_id, tid)
+        return any(str(t.get("user_id") or "") != self_user.get("id") for t in typers)
+
+    async def fetch_live_room_snapshot(
+        channel_id: str, thread_root_id: str | None, items: list[dict[str, Any]]
+    ) -> tuple[list[str], list[str]]:
+        item_ids = {i["msg_id"] for i in items}
+        created_dates = sorted(str(i.get("created_at") or "") for i in items if i.get("created_at"))
+        oldest_ts = created_dates[0] if created_dates else ""
+        room_update_lines: list[str] = []
+        active_typers: list[str] = []
+        try:
+            msgs: list[dict[str, Any]] = []
+            if thread_root_id:
+                data = await api("GET", f"/v1/messages/{thread_root_id}?include_thread=true")
+                if data.get("message"):
+                    msgs.append(data["message"])
+                if isinstance(data.get("replies"), list):
+                    msgs.extend(data["replies"])
+            else:
+                raw = await api("GET", f"/v1/channels/{channel_id}/messages?limit=15")
+                msgs = raw if isinstance(raw, list) else raw.get("messages", [])
+            typers = await get_active_typers(channel_id, thread_root_id)
+            filtered = [
+                m
+                for m in msgs
+                if m.get("id")
+                and str(m["id"]) not in item_ids
+                and (not oldest_ts or not m.get("created_at") or str(m["created_at"]) >= oldest_ts)
+            ]
+            filtered.sort(key=lambda m: str(m.get("created_at") or ""))
+            for m in filtered[-8:]:
+                aid = str(m.get("author_id") or m.get("sender_id") or "")
+                txt = str(m.get("plain_text") or m.get("text") or "").strip()
+                if txt and not is_internal_notice(txt):
+                    room_update_lines.append(f"- {format_user(aid)}: {txt}")
+            for t in typers:
+                if str(t.get("user_id") or "") != self_user.get("id"):
+                    h = str(t.get("handle") or "")
+                    dn = str(t.get("display_name") or h)
+                    active_typers.append(f"{dn} (@{h})")
+        except Exception:
+            pass
+        return room_update_lines, active_typers
 
     async def fetch_backfill(
         channel_id: str, thread_root_id: str | None, exclude_ids: set[str]
@@ -287,6 +385,15 @@ async def run_bridge(cfg: BridgeConfig) -> None:
             participants = [format_user(str(uid)) for uid in (ch.get("member_ids") or [])]
             exclude_ids = {i["msg_id"] for i in items}
             history_lines = [] if is_direct else await fetch_backfill(channel_id, thread_root_id, exclude_ids)
+            room_update_lines: list[str] = []
+            active_typers: list[str] = []
+            if not is_direct:
+                room_update_lines, active_typers = await fetch_live_room_snapshot(
+                    channel_id, thread_root_id, items
+                )
+                if history_lines and room_update_lines:
+                    hist_set = set(history_lines)
+                    room_update_lines = [ln for ln in room_update_lines if ln not in hist_set]
 
             is_batch = len(items) > 1
             body_text = (
@@ -316,6 +423,8 @@ async def run_bridge(cfg: BridgeConfig) -> None:
                     thread_root_id=thread_root_id,
                     body=body_text,
                     history_lines=history_lines,
+                    room_update_lines=room_update_lines,
+                    active_typers=active_typers,
                     is_batch=is_batch,
                     is_session_init=is_session_init,
                     members_updated=members_updated,
@@ -396,6 +505,7 @@ async def run_bridge(cfg: BridgeConfig) -> None:
                     "attachments": [],
                 },
             )
+            last_spoke_at[room_key] = time.monotonic()
             saved_id = str(saved.get("id") or "")
             if target_thread:
                 participated_threads.add(f"{channel_id}:{target_thread}")
@@ -466,7 +576,8 @@ async def run_bridge(cfg: BridgeConfig) -> None:
 
         thread_root_id = str(msg["thread_root_id"]) if msg.get("thread_root_id") else None
         mentioned_handles = extract_mentioned_handles(plain_text)
-        mentioned = is_mentioned(plain_text, self_user["handle"], msg.get("body"), self_user["id"])
+        direct_mention = is_direct_mention(plain_text, self_user["handle"], msg.get("body"), self_user["id"])
+        mentioned = direct_mention or is_mentioned(plain_text, self_user["handle"], msg.get("body"), self_user["id"])
 
         if not should_wake(ch, thread_root_id, mentioned):
             return
@@ -480,6 +591,8 @@ async def run_bridge(cfg: BridgeConfig) -> None:
             "text": plain_text,
             "mentioned_handles": mentioned_handles,
             "mentioned": mentioned,
+            "direct_mention": direct_mention,
+            "created_at": str(msg.get("created_at") or ""),
         }
 
         is_direct = str(ch.get("kind")) == "direct"
@@ -489,7 +602,15 @@ async def run_bridge(cfg: BridgeConfig) -> None:
         if is_direct:
             asyncio.create_task(_safe_process(room_key, [item]))
         else:
-            coalescer.push(room_key, item, urgent=mentioned)
+            recently_participated = (time.monotonic() - last_spoke_at.get(room_key, 0.0)) < 300.0
+            delay_ms = compute_stagger_delay_ms(
+                is_direct=False,
+                direct_mention=direct_mention,
+                recently_participated=recently_participated,
+                min_ms=cfg.stagger_min_ms,
+                max_ms=cfg.stagger_max_ms,
+            )
+            coalescer.push(room_key, item, urgent=direct_mention, delay_ms=delay_ms)
 
     who = await api("GET", "/v1/auth/whoami")
     me = who.get("user") or {}
